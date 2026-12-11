@@ -101,7 +101,7 @@ app.use((req, res, next) => {
   next();
 });
 
-app.options('*', (_req, res) => {
+app.options('/{*splat}', (_req, res) => {
   res.sendStatus(204);
 });
 
