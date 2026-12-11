@@ -1,13 +1,37 @@
 name: Release
 
-# Runs when a version tag such as v0.2.0 is pushed.
-# 1. Verifies and packs the library and attaches the .tgz to the GitHub release.
-# 2. Publishes to npm only when the NPM_TOKEN secret exists (to be configured by the package owner).
+# Runs when a version tag such as v0.3.0 is pushed.
+# 1. Verifies and packs the package (library and CLI) and attaches the .tgz, the Python sdist and the
+#    wheel to the GitHub release, with notes extracted from the matching CHANGELOG.md section. This
+#    GitHub release plus the Docker images below are the actual "release" - npm and PyPI are optional.
+# 2. Optionally publishes to npm (trusted publishing with the NPM_TOKEN secret as a fallback) and to
+#    PyPI (trusted publishing) on a real release tag, if those are configured. Each publish step is
+#    `continue-on-error: true`: a missing NPM_TOKEN or unconfigured PyPI trusted publisher prints a
+#    clear error annotation and is visible as a failed (orange) step in the run, but it does NOT fail
+#    the job or block the GitHub release / Docker images below. Configure them later and re-run this
+#    workflow (workflow_dispatch with the same tag) to publish retroactively.
+# 3. Builds the Docker images and pushes them to GitHub Container Registry on a real release tag:
+#    ghcr.io/jmmana/agent-viewer:<version>      office + API in one container (target app), also :latest
+#    ghcr.io/jmmana/agent-viewer:<version>-api  API only (target api), also :latest-api
+# 4. Publishes the workspace packages to npm the same optional way: packages/openai-agents, packages/sdk and
+#    then packages/langgraph (which needs the SDK). The PyPI distribution already carries the Python LangGraph
+#    adapter (agent_viewer_langgraph.py, the "langgraph" extra).
+#
+# A prerelease tag (vX.Y.Z-rc.N, -beta.N or -alpha.N, for example v0.3.0-rc.1) is a dry run: every job
+# builds and checks everything, but nothing is published to npm, PyPI or GHCR, and the GitHub release is
+# created as a prerelease. Use it to verify a release before tagging the real version.
+# See scripts/release-rules.mjs for the prerelease detection, version-alignment and changelog-extraction
+# logic shared with tests/release-versions.test.mjs.
 
 on:
   push:
     tags:
       - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Existing tag to re-run (for example v0.3.0). Used to retry a failed publish job.'
+        required: true
 
 permissions:
   contents: write
@@ -17,12 +41,17 @@ jobs:
   release:
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    outputs:
+      is_prerelease: ${{ steps.prerelease.outputs.is_prerelease }}
+      tag: ${{ steps.tag.outputs.tag }}
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.tag || github.ref }}
 
       - name: Use Node.js 24
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v6
         with:
           node-version: 24
           registry-url: 'https://registry.npmjs.org'
@@ -30,11 +59,37 @@ jobs:
       - name: Install dependencies
         run: npm ci
 
-      - name: Check version matches tag
+      - name: Resolve tag
+        id: tag
+        run: echo "tag=${{ inputs.tag || github.ref_name }}" >> "$GITHUB_OUTPUT"
+
+      - name: Detect prerelease
+        id: prerelease
+        env:
+          TAG: ${{ steps.tag.outputs.tag }}
         run: |
-          version="v$(node -p "require('./package.json').version")"
-          if [ "$version" != "$GITHUB_REF_NAME" ]; then
-            echo "package.json version $version does not match tag $GITHUB_REF_NAME"
+          if node scripts/release-rules.mjs is-prerelease "$TAG"; then
+            echo "is_prerelease=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "is_prerelease=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Check version matches tag
+        env:
+          TAG: ${{ steps.tag.outputs.tag }}
+        run: node scripts/release-rules.mjs check-versions "$TAG"
+
+      # packages/langgraph (issue #346) ships in lockstep with the release tag, same rule as the root package.json
+      # and sdk/python/pyproject.toml above. "${TAG#v}" is the tag's full version, prerelease suffix included,
+      # the same value check-versions expects.
+      - name: Check packages/langgraph version matches tag
+        env:
+          TAG: ${{ steps.tag.outputs.tag }}
+        run: |
+          expected="${TAG#v}"
+          lg_version=$(node -p "require('./packages/langgraph/package.json').version")
+          if [ "$lg_version" != "$expected" ]; then
+            echo "::error title=version mismatch::packages/langgraph/package.json is at $lg_version but the tag $TAG expects $expected. Bump it with the release." >> /dev/stderr
             exit 1
           fi
 
@@ -46,27 +101,394 @@ jobs:
       - name: Build and check package
         run: |
           npm run build:lib
+          npm run build:cli
           npm run check:package
 
       - name: Pack
         run: npm pack
 
-      - name: Attach package to the GitHub release
+      - name: Extract changelog section
+        env:
+          TAG: ${{ steps.tag.outputs.tag }}
+        run: node scripts/release-rules.mjs changelog-section "$TAG" > release-notes.md
+
+      # Issue #402: the standalone audit-bundle verifier (#401) ships as its own release asset too, not only
+      # inside the .tgz, so an auditor can download and check it (and its checksum) without installing the
+      # package at all. `npm run build:cli` above already produced dist-cli/verify-audit-bundle.mjs.
+      - name: Checksum the standalone audit-bundle verifier
+        id: verifier_checksum
+        run: |
+          cp dist-cli/verify-audit-bundle.mjs verify-audit-bundle.mjs
+          sha256sum verify-audit-bundle.mjs > verify-audit-bundle.mjs.sha256
+          checksum=$(cut -d ' ' -f 1 verify-audit-bundle.mjs.sha256)
+          echo "checksum=$checksum" >> "$GITHUB_OUTPUT"
+          {
+            echo ""
+            echo "## Audit bundle verifier"
+            echo ""
+            echo "Standalone, zero-dependency: verify an offline audit bundle (\`agent-viewer audit export\`, issue #400) without installing this package. SHA-256: \`$checksum\`"
+          } >> release-notes.md
+
+      - name: Create or update the GitHub release
         env:
           GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.tag.outputs.tag }}
+          IS_PRERELEASE: ${{ steps.prerelease.outputs.is_prerelease }}
         run: |
-          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
-            gh release upload "$GITHUB_REF_NAME" warlockcode-agent-viewer-*.tgz --clobber
+          extra_flags=()
+          if [ "$IS_PRERELEASE" = "true" ]; then
+            extra_flags+=(--prerelease)
+          fi
+          assets=(warlockcode-agent-viewer-*.tgz verify-audit-bundle.mjs verify-audit-bundle.mjs.sha256)
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "${assets[@]}" --clobber
           else
-            gh release create "$GITHUB_REF_NAME" warlockcode-agent-viewer-*.tgz --title "$GITHUB_REF_NAME" --notes "See CHANGELOG.md"
+            gh release create "$TAG" "${assets[@]}" \
+              --title "$TAG" --notes-file release-notes.md "${extra_flags[@]}"
           fi
 
       - name: Publish to npm
+        continue-on-error: true
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+          IS_PRERELEASE: ${{ steps.prerelease.outputs.is_prerelease }}
+          TAG: ${{ steps.tag.outputs.tag }}
         run: |
+          if [ "$IS_PRERELEASE" = "true" ]; then
+            echo "Prerelease tag ($TAG): skipping npm publish (dry run)." | tee -a "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
           if [ -z "$NODE_AUTH_TOKEN" ]; then
-            echo "NPM_TOKEN is not configured: skipping npm publish."
+            echo "::error title=npm publish blocked::NPM_TOKEN is not configured. Configure npm trusted publishing or the NPM_TOKEN secret before tagging a real (non-prerelease) release." >> /dev/stderr
+            echo "npm publish blocked: NPM_TOKEN is missing on a real release tag ($TAG)." >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
+          npm publish --provenance --access public --ignore-scripts
+
+  # Publishes packages/openai-agents (@warlockcode/agent-viewer-openai-agents, issue #361) after the main
+  # package above, same skip-without-NPM_TOKEN pattern. Kept version-lockstep with the main package.json by a
+  # direct string comparison here rather than extending scripts/release-rules.mjs's check-versions, which
+  # today only knows about the root package.json and sdk/python/pyproject.toml (issue #99/#346's own
+  # packages/sdk publish wiring is a separate, not-yet-done piece; this package still depends on
+  # @warlockcode/agent-viewer-sdk, currently unpublished, so this publish step will itself fail to resolve
+  # that dependency from the registry until #346 ships it, same documented gap as packages/sdk's own release
+  # wiring).
+  release-openai-agents:
+    needs: release
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.release.outputs.tag }}
+
+      - name: Use Node.js 24
+        uses: actions/setup-node@v6
+        with:
+          node-version: 24
+          registry-url: 'https://registry.npmjs.org'
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Build workspace packages (packages/sdk, packages/openai-agents)
+        run: npm run build:packages
+
+      - name: Check packages/openai-agents version is in lockstep with the main package
+        run: |
+          main_version=$(node -p "require('./package.json').version")
+          oa_version=$(node -p "require('./packages/openai-agents/package.json').version")
+          if [ "$main_version" != "$oa_version" ]; then
+            echo "::error title=version lockstep broken::packages/openai-agents is at $oa_version but the main package is at $main_version. Bump both together." >> /dev/stderr
+            exit 1
+          fi
+
+      - name: Check package (publint + attw)
+        run: npm run check:package:openai-agents
+
+      - name: Publish packages/openai-agents to npm
+        continue-on-error: true
+        working-directory: packages/openai-agents
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+          IS_PRERELEASE: ${{ needs.release.outputs.is_prerelease }}
+          TAG: ${{ needs.release.outputs.tag }}
+        run: |
+          if [ "$IS_PRERELEASE" = "true" ]; then
+            echo "Prerelease tag ($TAG): skipping packages/openai-agents npm publish (dry run)." | tee -a "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          if [ -z "$NODE_AUTH_TOKEN" ]; then
+            echo "::error title=npm publish blocked::NPM_TOKEN is not configured. Configure npm trusted publishing or the NPM_TOKEN secret before tagging a real (non-prerelease) release." >> /dev/stderr
+            echo "packages/openai-agents npm publish blocked: NPM_TOKEN is missing on a real release tag ($TAG)." >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
+          npm publish --provenance --access public --ignore-scripts
+
+  # Publishes packages/sdk (@warlockcode/agent-viewer-sdk), the peer dependency of packages/langgraph, before
+  # release-langgraph below, same skip-without-NPM_TOKEN pattern. packages/sdk keeps its own version line, so a
+  # version already on the registry is skipped instead of failing the publish.
+  release-sdk:
+    needs: release
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.release.outputs.tag }}
+
+      - name: Use Node.js 24
+        uses: actions/setup-node@v6
+        with:
+          node-version: 24
+          registry-url: 'https://registry.npmjs.org'
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Build packages/sdk
+        run: npm run build --workspace packages/sdk
+
+      - name: Check package (publint + attw)
+        run: npm run check:package:sdk
+
+      - name: Publish packages/sdk to npm
+        continue-on-error: true
+        working-directory: packages/sdk
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+          IS_PRERELEASE: ${{ needs.release.outputs.is_prerelease }}
+          TAG: ${{ needs.release.outputs.tag }}
+        run: |
+          if [ "$IS_PRERELEASE" = "true" ]; then
+            echo "Prerelease tag ($TAG): skipping packages/sdk npm publish (dry run)." | tee -a "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          if [ -z "$NODE_AUTH_TOKEN" ]; then
+            echo "::error title=npm publish blocked::NPM_TOKEN is not configured. Configure npm trusted publishing or the NPM_TOKEN secret before tagging a real (non-prerelease) release." >> /dev/stderr
+            echo "packages/sdk npm publish blocked: NPM_TOKEN is missing on a real release tag ($TAG)." >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
+          sdk_version=$(node -p "require('./package.json').version")
+          if npm view "@warlockcode/agent-viewer-sdk@$sdk_version" version >/dev/null 2>&1; then
+            echo "packages/sdk $sdk_version is already on npm: skipping its publish." | tee -a "$GITHUB_STEP_SUMMARY"
             exit 0
           fi
           npm publish --provenance --access public --ignore-scripts
+
+  # Publishes packages/langgraph (@warlockcode/agent-viewer-langgraph, issues #344/#346) after
+  # @warlockcode/agent-viewer-sdk (release-sdk above), its peer dependency, same skip-without-NPM_TOKEN pattern.
+  # Its version is checked against the tag in the release job.
+  release-langgraph:
+    needs: [release, release-sdk]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.release.outputs.tag }}
+
+      - name: Use Node.js 24
+        uses: actions/setup-node@v6
+        with:
+          node-version: 24
+          registry-url: 'https://registry.npmjs.org'
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Build packages/sdk and packages/langgraph
+        run: |
+          npm run build --workspace packages/sdk
+          npm run build --workspace packages/langgraph
+
+      - name: Check package (publint)
+        run: npx --no-install publint --strict packages/langgraph
+
+      - name: Publish packages/langgraph to npm
+        continue-on-error: true
+        working-directory: packages/langgraph
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+          IS_PRERELEASE: ${{ needs.release.outputs.is_prerelease }}
+          TAG: ${{ needs.release.outputs.tag }}
+        run: |
+          if [ "$IS_PRERELEASE" = "true" ]; then
+            echo "Prerelease tag ($TAG): skipping packages/langgraph npm publish (dry run)." | tee -a "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          if [ -z "$NODE_AUTH_TOKEN" ]; then
+            echo "::error title=npm publish blocked::NPM_TOKEN is not configured. Configure npm trusted publishing or the NPM_TOKEN secret before tagging a real (non-prerelease) release." >> /dev/stderr
+            echo "packages/langgraph npm publish blocked: NPM_TOKEN is missing on a real release tag ($TAG)." >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
+          npm publish --provenance --access public --ignore-scripts
+
+  pypi:
+    needs: release
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment: pypi
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.release.outputs.tag }}
+
+      - name: Use Python 3.11
+        uses: actions/setup-python@v7
+        with:
+          python-version: '3.11'
+
+      - name: Install build tools
+        run: python -m pip install --upgrade build twine
+
+      - name: Build sdist and wheel
+        run: python -m build sdk/python --outdir dist
+
+      - name: Check distribution metadata
+        run: twine check dist/*
+
+      - name: Install the wheel and import it in a clean venv
+        run: |
+          python -m venv /tmp/agent-viewer-venv
+          /tmp/agent-viewer-venv/bin/pip install dist/*.whl
+          cd /tmp && /tmp/agent-viewer-venv/bin/python -c "import agent_viewer; print(agent_viewer.__file__)"
+
+      - name: Prerelease summary
+        if: needs.release.outputs.is_prerelease == 'true'
+        env:
+          TAG: ${{ needs.release.outputs.tag }}
+        run: |
+          echo "Prerelease tag ($TAG): skipping PyPI publish (dry run)." | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Publish to PyPI
+        if: needs.release.outputs.is_prerelease != 'true'
+        continue-on-error: true
+        uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          packages-dir: dist/
+
+      - name: Attach distributions to the GitHub release
+        if: needs.release.outputs.is_prerelease != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.release.outputs.tag }}
+        run: gh release upload "$TAG" dist/* --clobber
+
+  docker:
+    needs: [release, pypi]
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      packages: write
+    env:
+      IMAGE: ghcr.io/jmmana/agent-viewer
+      IS_PRERELEASE: ${{ needs.release.outputs.is_prerelease }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.release.outputs.tag }}
+
+      - name: Set up QEMU (arm64 images)
+        uses: docker/setup-qemu-action@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v4
+
+      - name: Log in to GitHub Container Registry
+        if: needs.release.outputs.is_prerelease != 'true'
+        uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Tags for the office + API image
+        id: app-meta
+        uses: docker/metadata-action@v6
+        with:
+          images: ${{ env.IMAGE }}
+          tags: |
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+          flavor: |
+            latest=auto
+          labels: |
+            org.opencontainers.image.title=Agent Viewer
+            org.opencontainers.image.description=Agent Viewer office and ingestion API in one container
+
+      - name: Build (and push on a real release) the office + API image
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          file: docker/Dockerfile
+          target: app
+          platforms: linux/amd64,linux/arm64
+          push: ${{ needs.release.outputs.is_prerelease != 'true' }}
+          tags: ${{ steps.app-meta.outputs.tags }}
+          labels: ${{ steps.app-meta.outputs.labels }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Tags for the API image
+        id: api-meta
+        uses: docker/metadata-action@v6
+        with:
+          images: ${{ env.IMAGE }}
+          tags: |
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+          flavor: |
+            latest=auto
+            suffix=-api,onlatest=true
+          labels: |
+            org.opencontainers.image.title=Agent Viewer API
+            org.opencontainers.image.description=Agent Viewer ingestion API (REST, batch, SSE, webhooks)
+
+      - name: Build (and push on a real release) the API image
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          file: docker/Dockerfile
+          target: api
+          platforms: linux/amd64,linux/arm64
+          push: ${{ needs.release.outputs.is_prerelease != 'true' }}
+          tags: ${{ steps.api-meta.outputs.tags }}
+          labels: ${{ steps.api-meta.outputs.labels }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Prerelease summary
+        if: needs.release.outputs.is_prerelease == 'true'
+        run: |
+          echo "Prerelease tag: built both images to verify they build, did not push to GHCR (dry run)." | tee -a "$GITHUB_STEP_SUMMARY"
+
+      # GHCR creates a new package as private, and the GITHUB_TOKEN cannot change that. Until the owner makes it
+      # public once, `docker pull` without logging in fails. The summary says so on every real release.
+      - name: Image visibility
+        if: needs.release.outputs.is_prerelease != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          visibility=$(gh api "/users/${GITHUB_REPOSITORY_OWNER}/packages/container/agent-viewer" --jq .visibility 2>/dev/null || echo unknown)
+          settings="https://github.com/users/${GITHUB_REPOSITORY_OWNER}/packages/container/agent-viewer/settings"
+          {
+            echo "## Container images"
+            echo ""
+            echo "Published \`${IMAGE}\` (office and API) and the \`-api\` tags (API only)."
+            echo ""
+            echo "Package visibility: **${visibility}**."
+            if [ "$visibility" != "public" ]; then
+              echo ""
+              echo "GHCR creates new packages as **private**, and this workflow cannot change that. If this is the first publish (or the visibility above is not public), make the package public once so \`docker pull ${IMAGE}\` works without logging in: open ${settings}, then Danger Zone > Change visibility > Public."
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+          if [ "$visibility" != "public" ]; then
+            echo "::warning title=GHCR package visibility::${IMAGE} is ${visibility}. Make it public once in ${settings} (Danger Zone > Change visibility)."
+          fi
